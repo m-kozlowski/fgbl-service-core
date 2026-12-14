@@ -12,7 +12,7 @@ enum {
     FGBL_TARGET_RTCB = 0x05,
 };
 
-/* Shared with the CAN v2 status encoding. */
+/* These values also encode storage errors in service replies. */
 typedef enum {
     STORAGE_OK = 0,
     STORAGE_BAD_TARGET = 5,
@@ -30,20 +30,28 @@ typedef enum {
 #define FGBL_FLASH_WORD_SIZE 32u
 #define FGBL_NOR_PAGE_SIZE 256u
 
-/* Drivers operate on a single bank/page at a time and return positive on success. */
+/* All callbacks returning int use a positive value for success and zero
+ * for failure. Do not return negative error codes.
+ * A read can cross flash banks and NOR pages. The core splits writes at
+ * internal flash sectors or NOR pages. Each erase covers one internal
+ * flash sector or one NOR erase block. */
 typedef struct {
     int (*read)(void *context, uint8_t target, uint32_t offset,
                 uint8_t *destination, uint16_t length);
     int (*erase)(void *context, uint8_t target, uint32_t offset, uint32_t length);
     int (*write)(void *context, uint8_t target, uint32_t offset,
                  const uint8_t *source, uint16_t length);
-    /* Check the complete internal flash range before a multi-sector erase. */
+    /* The updater calls this hook directly to check the full range with
+     * the same flash driver and context that will perform the erase.
+     * Success means every sector in the range is erasable. The core's
+     * single-sector fgbl_erase does not invoke this hook. */
     int (*can_erase_flash)(void *context, uint32_t address, uint32_t length);
     void *context;
-    uint16_t failed_sectors;
-    /* Optional bounded work between operations, using the driver context. */
+    uint16_t failed_sectors; /* Start at zero. The core maintains this mask. */
+    /* Optional bounded work before each read-back block. */
     void (*housekeeping)(void *context);
-    /* Refusing an operation before it starts preserves the sector mask. */
+    /* Optional check before each erase and each flash or NOR write fragment.
+     * Returning false refuses the operation and preserves the sector mask. */
     bool (*ready)(void *context);
 } FgblStorage;
 

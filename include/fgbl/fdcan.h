@@ -16,13 +16,16 @@ enum {
 };
 
 /* The caller supplies a 16 MHz kernel clock, enables and resets FDCAN1,
- * and provides millis and housekeeping. Set internal for an HSI source. */
+ * and provides millis and housekeeping. Set internal for an HSI source.
+ * Initialization returns zero on success or a negative timeout code. */
 int fgbl_fdcan_init(const FgblServiceIo *io, bool internal);
 
-/* Return 1 for a frame, 0 for an empty FIFO, or -1 on invalid data or bus-off. */
+/* The receiver returns 1 for a frame, 0 for an empty FIFO or -1 on
+ * invalid data or bus-off. */
 int fgbl_fdcan_receive(void *context, uint8_t frame[8], uint8_t *length);
 
-/* Return 0 only after hardware confirms transmission, a negative value on failure. */
+/* The send callback passes its FgblServiceIo to this function.
+ * The driver returns zero after TX confirmation or a negative error. */
 int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frame, uint8_t length);
 
 #endif

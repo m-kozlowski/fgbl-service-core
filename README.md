@@ -1,48 +1,47 @@
 # fgbl-service-core
 
-A freestanding C11 bootloader service for Air11 on STM32H753. Airbreak and
-OpenFGBL use the same [protocol](docs/protocol.md), ISO-TP transport,
-FDCAN1 driver, block codec and storage checks.
+A freestanding C11 bootloader service for Air11. It gives a host read and
+write access to internal flash, SPI NOR, backup SRAM, AXI SRAM and RTC
+backup registers over CAN.
+
+The core provides the [service protocol](docs/protocol.md), ISO-TP
+transport, CAN driver, LZ4 block compression and storage access with
+read-back verification. The bootloader supplies the flash and NOR drivers.
 
 ## Integration
 
-Compile the C files in `src/` for the bootloader ABI. Add `include/` and
-`third_party/lz4/` to the header search path. Compile `third_party/lz4/lz4.c`
-once. Freestanding builds define `LZ4_FREESTANDING=1` and map
-`LZ4_memcpy`, `LZ4_memmove` and `LZ4_memset` to their memory primitives.
+1. Initialize [FgblStorage](include/fgbl/storage.h) with the flash and NOR
+   driver callbacks. In the `read` and `write` callbacks, route RAM and
+   register accesses to the [memory driver](include/fgbl/memory.h).
+   Keep the same storage context across transport restarts to retain the
+   failed-sector mask.
+2. Set up [FgblServiceCommands](include/fgbl/commands.h) with the storage
+   context, bootloader build ID, LZ4 buffers and `security_info` callback.
+   Save the running bootloader's policy and key digests at service entry.
+   Read live hardware flags in the callback for each `SECURITY_INFO` request.
+3. Configure [FgblServiceIo](include/fgbl/service.h) with a millisecond
+   clock and a bounded `housekeeping` callback. Use `fgbl_fdcan_receive`
+   for `receive` and wrap `fgbl_fdcan_send` in the `send` callback.
+   For `RESET`, the core calls `after_send` once the controller confirms
+   the reply. Reset the device in that callback.
+4. Select a 16 MHz CAN kernel clock, enable and reset the controller,
+   then call [fgbl_fdcan_init](include/fgbl/fdcan.h). Check its result
+   before starting the session.
+5. Call `fgbl_service_init` with `fgbl_service_dispatch` and a pointer to
+   the `FgblServiceCommands` instance. Run `fgbl_service_poll` in the
+   bootloader's event loop. Transports that deliver complete packets
+   can use `fgbl_service_packet`.
 
-1. Initialize a [storage context](include/fgbl/storage.h) with the internal
-   flash and SPI NOR drivers. Use [the memory driver](include/fgbl/memory.h)
-   for the three RAM and register targets. Callbacks return a positive
-   value on success. The core verifies each operation by reading it back.
-   Keep the storage context across transport restarts.
-2. Provide [command state](include/fgbl/commands.h) with a 16-byte identity,
-   a raw block buffer of `FGBL_SERVICE_BLOCK_MAX` bytes and aligned
-   `LZ4_stream_t` storage. Capture the running image's policy and ordered
-   digest list before any image replacement. Read live flash flags on
-   each SECURITY_INFO request.
-3. Select the kernel clock, reset the controller and call
-   [fgbl_fdcan_init](include/fgbl/fdcan.h). The bootloader supplies
-   monotonic milliseconds and a bounded housekeeping callback for polling
-   and wait loops. The storage readiness callback runs at idle boundaries
-   before flash or NOR operations.
-4. Initialize one [session](include/fgbl/service.h) with `fgbl_service_init`
-   and `fgbl_service_dispatch`. Call `fgbl_service_poll` for CAN frames.
-   A transport with complete packets can call `fgbl_service_packet` with
-   a synchronous transmitter. Return zero only after final TX confirmation.
-   The service then invokes `after_send` for deferred actions.
-
-Run the service on one event loop. Serialize callers and keep all buffers
-alive through transmission. Reserve RAM for the service, drivers, lookup
-data, stack and interrupts when the running flash image may be unavailable.
-The bootloader owns the watchdog and timeouts inside blocking hardware calls.
+Serialize access to the session and keep its contexts and buffers alive
+until it ends. During bootloader erase and programming, keep the service,
+drivers, active interrupt handlers, vectors, stack and data in RAM.
+The bootloader must service the watchdog and enforce timeouts inside
+blocking driver calls.
 
 ## Licensing
 
-The service is distributed under the [MIT license](LICENSE).
-[LZ4 1.10.0](https://github.com/lz4/lz4/tree/v1.10.0/lib) by Yann Collet
-uses the [BSD 2-Clause license](third_party/lz4/LICENSE). This copy rejects
-zero match distances on all three safe decoder paths. Include both notices
-and licenses when distributing binaries.
-
-[Project repository](https://github.com/m-kozlowski/fgbl-service-core)
+[fgbl-service-core](https://github.com/m-kozlowski/fgbl-service-core)
+uses the [MIT license](LICENSE). The modified copy of
+[LZ4](https://github.com/lz4/lz4/tree/v1.10.0/lib) by Yann Collet uses the
+[BSD 2-Clause license](third_party/lz4/LICENSE).
+Include both copyright notices and licenses when distributing binaries.

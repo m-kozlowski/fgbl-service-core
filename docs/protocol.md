@@ -1,15 +1,18 @@
 # Air11 Bootloader Service Protocol
 
-Service 0.16.0 implements protocol version 2. Airbreak and OpenFGBL use
-the same packet format for internal flash, SPI NOR, backup SRAM, AXI SRAM
-and RTC backup registers. CAN uses ISO-TP to carry these packets.
+A host uses the Air11 bootloader service to read, erase and write storage
+over CAN, query the running bootloader and request a reset. Each request
+and response occupies one ISO-TP (ISO 15765-2) packet.
+
+MUST, SHOULD and MAY indicate host requirements, recommendations and
+options, respectively.
 
 ## Contents
 
 - [Transport](#transport)
-- [Versioning and compatibility](#versioning-and-compatibility)
 - [ISO-TP framing](#iso-tp-framing)
 - [Service packet](#service-packet)
+- [Versioning and compatibility](#versioning-and-compatibility)
 - [Transactions](#transactions)
 - [Command space](#command-space)
 - [Targets and geometry](#targets-and-geometry)
@@ -24,11 +27,10 @@ and RTC backup registers. CAN uses ISO-TP to carry these packets.
   - [SECURITY_INFO](#security_info-0x09)
 - [Status values](#status-values)
 - [Error mapping](#error-mapping)
-- [Implementation checklist](#implementation-checklist)
 
 ## Transport
 
-Direct communication uses classic CAN.
+The service uses classic CAN.
 
 | Setting | Value |
 |---------|-------|
@@ -39,45 +41,11 @@ Direct communication uses classic CAN.
 | Host to service | `0x3c1` |
 | Service to host | `0x3c0` |
 
-A client MUST NOT have more than one active transaction. The service MUST NOT
-send unsolicited packets. A normal, unpatched application does not implement
-this endpoint.
-
-## Versioning and compatibility
-
-Three independent identifiers are exposed.
-
-| Identifier | Location | Meaning |
-|------------|----------|---------|
-| protocol version | packet header byte 1 | compatibility of framing and existing command semantics |
-| service version | first three INFO payload bytes | exact service implementation release |
-| bootloader build ID | remaining INFO payload bytes | native bootloader build containing the service |
-
-Protocol version is the compatibility boundary. An incompatible change to the
-packet envelope, transport rules, or meaning of an existing command, target,
-or status MUST use a new protocol version. A compatible implementation MAY add
-new command, target, or status values while retaining the existing values and
-semantics.
-
-A receiver that can parse the header but does not support its protocol version
-MUST return `BadVersion`. A client MUST reject a response carrying a protocol
-version it does not support.
-
-Starting with 0.16.0, a published service version guarantees all eight
-core commands, their reply formats, and the five storage targets. The
-bootloader build ID identifies the running product and its extensions.
-Airbreak implements the core commands. OpenFGBL also implements commands
-`0x0d` and `0x0e` under its own boot contract.
-
-A compatible addition increments the minor version. A compatible fix
-increments the patch version. Incompatible wire changes require both a
-new protocol version and a new major service version.
-
 ## ISO-TP framing
 
-Complete service packets are transported using normal-addressing ISO-TP with
-12-bit First Frame lengths. There is no address byte before the ISO-TP PCI.
-The maximum complete packet is 4095 bytes.
+The host MUST use normal-addressing ISO-TP. The first CAN data byte
+contains the protocol control information (PCI). The 12-bit First Frame
+length limits each packet to 4095 bytes.
 
 | Frame | PCI layout | Data |
 |-------|------------|------|
@@ -86,52 +54,53 @@ The maximum complete packet is 4095 bytes.
 | Consecutive Frame | `0x2S` | Up to 7 packet bytes. Sequence `S` wraps modulo 16 |
 | Flow Control | `0x3F BS ST` | flow status, block size, separation time |
 
-The fixed service header and CRC occupy 10 bytes, so every valid service
-packet uses a First Frame and at least one Consecutive Frame. Single Frame is
-recognized by the transport decoder but cannot contain a complete service
-packet.
+The header and CRC alone occupy 10 bytes. Every service packet requires
+a First Frame and at least one Consecutive Frame. A Single Frame holds
+at most seven bytes, so the service discards it without replying.
 
-The 0.16.0 service advertises `BS=32`, `STmin=0` while receiving requests. A
-host MUST obey the values in each Flow Control frame rather than assume these
-constants. It MUST stop after each nonzero `BS` block and wait for another
-Continue To Send Flow Control frame.
+Flow Control status `F` is `0` for Continue To Send, `1` for Wait and `2`
+for Overflow. `BS` counts Consecutive Frames. `ST` encodes the minimum
+separation time (`STmin`) in milliseconds for `0x00..0x7f` and in steps of
+100 microseconds for `0xf1..0xf9` (100 to 900 microseconds).
 
-When sending a response, the service MUST follow the `BS` supplied by the
-host. `BS=0` permits sending the remainder of the packet without another Flow
-Control frame. The 0.16.0 service transmitter supports only `STmin=0`. A
-conforming host MUST advertise zero to that implementation. It accepts
-Continue To Send and Wait flow statuses and rejects Overflow or unsupported
-Flow Control values.
+When sending a request, the host MUST honor each Flow Control frame.
+It MUST wait for Continue To Send after the First Frame and, for nonzero
+`BS`, after each block before sending more frames. Each Continue To Send
+sets the block size and minimum separation time for the next block.
 
-The receiver expires an unfinished request 1000 ms after the last accepted
-frame. The sender abandons a response after 1000 ms waiting for Flow Control.
-Wait frames do not extend this deadline. A new First Frame or Single Frame
-during this wait immediately abandons the old response and is processed as
-a new request.
+When receiving a response, the host MUST advertise `STmin=0`. The service
+honors the host's block size. With a zero block size, the service sends
+the rest of the packet without further Flow Control. The service accepts
+Continue To Send and Wait. Overflow, an unknown flow status or a nonzero
+separation time on Continue To Send ends the transfer.
 
-The service sends Flow Control on `0x3c0` and the host on `0x3c1`.
+The service discards an unfinished request 1000 ms after the last accepted
+frame. It waits up to 1000 ms for each response Flow Control frame.
+Wait frames leave this deadline unchanged. A First Frame or Single Frame
+interrupts a partially received request or a response waiting for Flow
+Control. Only a First Frame starts a new request.
 
 ## Service packet
 
-All integer fields MUST be serialized little-endian.
+The host MUST encode and decode multibyte integers in the service packet
+in little-endian order. The types `u8`, `u16` and `u32` denote unsigned
+integers of 8, 16 and 32 bits. `bytes[N]` denotes a fixed-length field of
+N bytes.
 
-| Offset | Size | Field | Request value |
+| Offset | Type | Field | Request value |
 |--------|------|-------|---------------|
-| `0x00` | 1 | magic | MUST be `0xa5` |
-| `0x01` | 1 | protocol version | MUST be `2` |
-| `0x02` | 1 | command | command ID |
-| `0x03` | 1 | status | MUST be `0` |
-| `0x04` | 2 | sequence | host-selected transaction value |
-| `0x06` | 2 | payload length | number of payload bytes |
-| `0x08` | variable | payload | command-specific |
-| after payload | 2 | CRC16 | header and payload |
+| `0x00` | `u8` | magic | MUST be `0xa5` |
+| `0x01` | `u8` | protocol version | MUST be `2` |
+| `0x02` | `u8` | command | command ID |
+| `0x03` | `u8` | status | MUST be `0` |
+| `0x04` | `u16` | sequence | host-selected transaction value |
+| `0x06` | `u16` | payload length | number of payload bytes |
+| `0x08` | `bytes` | payload | command-specific |
+| after payload | `u16` | CRC16 | computed CRC16-CCITT-FALSE value |
 
-The CRC MUST use CRC16-CCITT-FALSE with polynomial `0x1021`, initial value
-`0xffff`, and no final XOR. It is stored little-endian and covers the
-eight-byte header followed by the payload. It does not include the CRC field
-itself.
-
-The payload MUST NOT exceed 4085 bytes. The header and CRC add 10 bytes.
+The host MUST compute CRC16-CCITT-FALSE over the eight-byte header and
+payload using polynomial `0x1021`, initial value `0xffff` and no final XOR.
+The host MUST limit the payload to 4085 bytes.
 
 An INFO request with sequence `0x1234` has the following encoding.
 
@@ -139,39 +108,61 @@ An INFO request with sequence `0x1234` has the following encoding.
 a5 02 02 00 34 12 00 00 d1 df
 ```
 
+## Versioning and compatibility
+
+The packet header and INFO reply identify the service.
+
+| Identifier | Location | Meaning |
+|------------|----------|---------|
+| protocol version | packet header byte 1 | compatibility of framing and existing command semantics |
+| service version | first three INFO payload bytes | exact service implementation release |
+| bootloader build ID | remaining INFO payload bytes | running bootloader build |
+
+The host MUST reject responses with an unsupported protocol version.
+Bootloaders with the same service version provide the same set of
+shared commands, common reply formats and storage targets. The host
+SHOULD use the build ID to select
+[bootloader-specific commands](#command-space).
+
+A change to existing framing, command, target or status semantics requires
+a new protocol version and a new major service version. Compatible
+additions increment the minor component of the service version. Fixes
+increment its patch component.
+
 ## Transactions
 
-For every accepted request, the service MUST return one response with the same
-command and sequence. A client MUST validate both fields before accepting the
-response.
+The host MUST send only one request at a time. The service sends one
+response per accepted request.
 
-Successful responses MUST use status `0x00`. Error responses MUST preserve the
-command and sequence and MUST carry no payload. The service does not retry
-failed transactions.
+To identify late replies, the host SHOULD increment the 16-bit sequence
+for each request, wrapping from `0xffff` to `0x0000`. The service echoes
+the command and sequence. The host MUST check both along with the packet
+length, magic, version and CRC before using a reply.
 
-Sequence distinguishes a response from a delayed response to an earlier
-transaction. A client SHOULD increment the 16-bit value for each request and
-MUST NOT accept a response with a different value. Wrap from `0xffff` to
-`0x0000` is permitted.
+A successful response carries status `0x00`. An error response carries a
+nonzero status and an empty payload.
 
-The protocol defines no operation deadline and provides no progress or
-keepalive packets. ERASE and WRITE respond only after storage verification.
-After a timeout, a client MUST treat the result as unknown. It MAY retry INFO,
-SECURITY_INFO or READ. Before repeating ERASE or WRITE, it SHOULD reconnect
-and inspect the affected storage when doing so is possible. It MUST NOT
-assume that absence of a response means that a mutation did not occur.
+The service sends only the final result. For ERASE, WRITE and WRITE_LZ4,
+the host SHOULD include read-back verification in the operation timeout.
+For example, the host MAY set a 10 s timeout for ERASE of one 128 KiB
+`FGCB` sector. Resending a request starts a new operation even with the
+same sequence.
 
-Malformed ISO-TP traffic, a packet shorter than the fixed header and CRC, or a
-packet with the wrong magic MAY be discarded without a response.
+After a timeout, the host MUST treat the result as unknown. It MAY retry
+queries and reads. Before repeating an erase or write, the host SHOULD
+reconnect and inspect the affected range where possible.
 
 ## Command space
 
-The command field is one byte.
+The one-byte command field selects an operation. Shared commands and
+bootloader-specific extensions use a single set of IDs. Each new command
+takes an unassigned ID. Each ID has the same meaning across all
+bootloaders using this protocol version.
 
 | Range | Assignment |
 |-------|------------|
 | `0x00` | reserved |
-| `0x01` | reserved by the device. AirCANnect-local ENTER |
+| `0x01` | reserved for AirCANnect |
 | `0x02` | INFO |
 | `0x03` | READ |
 | `0x04` | ERASE |
@@ -180,27 +171,28 @@ The command field is one byte.
 | `0x07` | READ_LZ4 |
 | `0x08` | WRITE_LZ4 |
 | `0x09` | SECURITY_INFO |
-| `0x0a..0xff` | reserved for compatible extension |
+| `0x0a..0x0c` | unassigned |
+| `0x0d` | ENABLE_SECURITY (OpenFGBL extension) |
+| `0x0e` | DISABLE_SECURITY (OpenFGBL extension) |
+| `0x0f..0xff` | unassigned |
 
-Direct CAN clients MUST use only the assigned commands of their bootloader. The core
-returns `BadCommand` for commands outside its table. Bootloader extensions
-can handle their own commands before core dispatch.
+The host MUST use only commands assigned to the running bootloader.
+The service returns `BadCommand` for any other command.
 
 ## Targets and geometry
 
-Protocol version 2 assigns these one-byte target IDs.
+The host selects a storage target by its one-byte ID. It MUST check the
+range and alignment before issuing a request.
 
 | Target | Value | Address model |
 |--------|-------|---------------|
 | reserved | `0x00` | none |
-| `FGCB` | `0x01` | absolute STM32 address |
+| `FGCB` | `0x01` | absolute internal flash address |
 | `SPIN` | `0x02` | offset from start of SPI NOR |
 | `BKPS` | `0x03` | offset from start of backup SRAM |
 | `SRAM` | `0x04` | absolute AXI SRAM address |
-| `RTCB` | `0x05` | byte offset from RTC_BKP0R |
+| `RTCB` | `0x05` | byte offset from `BKP0R` |
 | reserved | `0x06..0xff` | none |
-
-The 0.16.0 implementation profile uses this geometry.
 
 | Property | `FGCB` | `SPIN` | `BKPS` | `SRAM` | `RTCB` |
 |----------|--------|--------|--------|--------|--------|
@@ -210,38 +202,35 @@ The 0.16.0 implementation profile uses this geometry.
 | Program unit | 32 bytes | byte ranges, split at 256-byte pages | byte ranges | byte ranges | 4 bytes |
 
 `RTCB` addresses 32 RTC backup registers, `BKP0R..BKP31R`, at physical
-addresses `0x58004050..0x580040CC`. Its offset and length must be multiples
-of four bytes.
+addresses `0x58004050..0x580040CC`. The host MUST align both offset and length
+to four bytes.
 
-Clients commonly group internal flash into four regions.
+Firmware images use these internal flash regions. The host addresses
+all of them through the `FGCB` target.
 
 | Region | Start | Length |
 |--------|-------|--------|
 | `FGBL` | `0x08000000` | `0x00020000` |
 | `CONF` | `0x08020000` | `0x00020000` |
 | `APPL` | `0x08040000` | `0x001c0000` |
-| `FGCB` | `0x08000000` | `0x00200000` |
-
-These region names are client conveniences, not additional protocol target
-IDs.
+| `FGCB` (complete image) | `0x08000000` | `0x00200000` |
 
 ## Commands
 
 ### INFO (`0x02`)
 
-The request payload MUST be empty.
+The host MUST send an empty payload. The service returns its version and
+the bootloader build ID in a 19-byte payload.
 
-The response payload MUST contain exactly 19 bytes.
-
-| Offset | Size | Field |
+| Offset | Type | Field |
 |--------|------|-------|
-| `0x00` | 1 | service major version |
-| `0x01` | 1 | service minor version |
-| `0x02` | 1 | service patch version |
-| `0x03` | 16 | bootloader build ID in ASCII |
+| `0x00` | `u8` | service major version |
+| `0x01` | `u8` | service minor version |
+| `0x02` | `u8` | service patch version |
+| `0x03` | `bytes[16]` | bootloader build ID in ASCII |
 
-The build-ID field is fixed-width. Clients MUST stop at the first NUL if one
-is present.
+The host MUST read the build ID up to the first NUL or the end of the
+field.
 
 ### READ (`0x03`)
 
@@ -253,9 +242,9 @@ Request payload
 | `0x01` | `u32` | offset or absolute address |
 | `0x05` | `u16` | requested data length |
 
-The requested length MUST be between 1 and 4085 bytes. The response payload
-MUST contain exactly that many data bytes and no metadata.
-`RTCB` returns each register as a little-endian 32-bit value.
+The host MUST request 1 to 4085 bytes. The response payload contains
+exactly the requested data. `RTCB` returns each register as a little-endian
+32-bit value.
 
 ### ERASE (`0x04`)
 
@@ -267,14 +256,13 @@ Request payload
 | `0x01` | `u32` | offset or absolute address |
 | `0x05` | `u32` | erase length |
 
-For `FGCB`, one request MUST select exactly one aligned 128 KiB sector. For
-`SPIN`, one request MUST select one aligned 4 KiB or 64 KiB block. Before
-returning success, the service MUST read the selected range back and verify
-that every byte is `0xff`.
+For `FGCB`, the host MUST select one aligned 128 KiB sector. For `SPIN`,
+it MUST select one aligned 4 KiB or 64 KiB block. The service returns
+`BadTarget` for `BKPS`, `SRAM` and `RTCB`.
 
-`BKPS`, `SRAM`, and `RTCB` do not support ERASE and return `BadTarget`.
-
-The successful response payload MUST be empty.
+The service reads the selected range back and verifies that every byte
+is `0xff` before reporting success. The successful reply has an empty
+payload.
 
 ### WRITE (`0x05`)
 
@@ -284,53 +272,57 @@ Request payload
 |--------|------|-------|
 | `0x00` | `u8` | target |
 | `0x01` | `u32` | offset or absolute address |
-| `0x05` | bytes | data to program |
+| `0x05` | `bytes` | data to program |
 
-WRITE data MUST NOT exceed 4080 bytes. `FGCB` addresses and lengths
-MUST be multiples of 32, so its largest request contains 4064 data bytes.
-`SPIN` writes MAY cross page boundaries. The service splits them into physical
-page-program operations. `BKPS` and `SRAM` accept unaligned byte ranges and do
-not require an erase operation. `RTCB` accepts whole 32-bit register values.
+The host MUST send 1 to 4080 data bytes. For `FGCB`, the host MUST align
+both address and length to 32 bytes. This limits a single `FGCB` write
+to 4064 data bytes.
 
-WRITE does not erase storage. Before programming `FGCB` or `SPIN`, the client
-MUST issue suitable ERASE commands. `BKPS`, `SRAM`, and `RTCB` are overwritten directly.
-Before returning success, the service MUST read each written fragment back and
-compare it with the request.
+The host MUST erase the destination before programming `FGCB` or `SPIN`.
+The service splits internal flash writes at sector boundaries and NOR
+writes at page boundaries. It writes `BKPS`, `SRAM` and `RTCB` directly.
+`BKPS` and `SRAM` accept unaligned byte ranges. `RTCB` accepts whole
+32-bit registers.
 
-The successful response payload MUST be empty.
+The service reads back each fragment and compares it with the request.
+The successful response payload is empty.
 
-For internal flash, a failed operation or failed readback marks the affected
-sector. Subsequent internal flash writes fail until every marked sector has
-been erased and verified. A transport restart within the running service
-retains these marks. A refused operation before the hardware starts leaves
-the mask unchanged. A failure during a multi-part request may follow a
-successful write of the preceding part. A driver may refuse a write when
-the supply is unstable or the destination overlaps the active workspace.
+The service marks an internal flash sector if an erase, write or
+verification fails. While any sector is marked, the service refuses
+WRITE and WRITE_LZ4 to every `FGCB` sector with `WriteFailure`. A
+successful ERASE clears the mark on the erased sector. Marks survive
+a transport restart. If the service refuses an operation before it
+starts, the marks remain unchanged.
+
+If a write spans multiple fragments, earlier fragments can remain written
+after a later failure. The service can refuse a write when the supply is
+unstable or the destination overlaps memory the bootloader is using.
 
 ### RESET (`0x06`)
 
-The request and successful response payloads MUST be empty. The service MUST
-complete CAN transmission of the response before requesting an MCU system
-reset.
+The host MUST send an empty payload. The service replies with an empty
+payload and requests a system reset only after the CAN controller confirms
+transmission of the success reply.
 
 ### READ_LZ4 (`0x07`)
 
-The request has the same layout as READ. The requested raw length MUST be
-between 1 and 4080 bytes.
+The request uses the READ layout. The host MUST request 1 to 4080 bytes
+of uncompressed data.
 
 Response payload
 
 | Offset | Type | Field |
 |--------|------|-------|
-| `0x00` | `u8` | codec: `0` raw, `1` LZ4 block |
+| `0x00` | `u8` | codec (`0` raw, `1` LZ4 block) |
 | `0x01` | `u16` | raw length |
-| `0x03` | bytes | encoded data |
+| `0x03` | `bytes` | encoded data |
 
-The raw length MUST equal the requested length. Codec `0` data MUST contain
-exactly that many bytes. Codec `1` data is an independent LZ4 block without a
-size prefix, frame header, checksum, or dictionary. It MUST decode to exactly
-the declared raw length. The service uses codec `1` only when the encoded data
-is smaller than the raw block.
+The host MUST check that the raw length matches the requested length.
+Codec `0` carries exactly that many raw bytes. Codec `1` carries an
+independent LZ4 block without a size prefix, frame header, checksum or
+dictionary. The host MUST reject a block that does not decode to the
+declared raw length. The service uses codec `1` only when compression
+reduces the block size.
 
 ### WRITE_LZ4 (`0x08`)
 
@@ -341,91 +333,121 @@ Request payload
 | `0x00` | `u8` | target |
 | `0x01` | `u32` | offset or absolute address |
 | `0x05` | `u16` | raw length |
-| `0x07` | bytes | LZ4 block |
+| `0x07` | `bytes` | LZ4 block |
 
-The raw length MUST be between 1 and 4080 bytes. The encoded block MUST contain
-between 1 and 4078 bytes and MUST decode to exactly the declared raw length.
-The decoded range follows the same target, alignment, erase, programming, and
-readback rules as WRITE. The successful response payload MUST be empty.
+The host MUST declare a raw length of 1 to 4080 bytes. It MUST supply an
+LZ4 block of 1 to 4078 bytes that decodes to exactly that length. The
+decoded range follows the target, alignment, erase, programming and
+read-back rules of WRITE. The successful response payload is empty.
 
 ### SECURITY_INFO (`0x09`)
 
-Starting with service 0.16.0, send the single byte `0x01` for the common
-reply. Its first two fields describe current hardware state. The remaining
-fields describe the bootloader running in RAM, including when its image in
-flash is being replaced.
+The host MUST send a single `0x01` byte for the common reply. It MAY
+send an empty payload for a bootloader-specific reply. In every layout,
+the first two bytes report live hardware state. The remaining fields
+describe the running bootloader even during replacement of its flash
+image.
 
-| Offset | Bytes | Meaning |
-| --- | ---: | --- |
-| 0 | 1 | MCU SECURITY enabled |
-| 1 | 1 | SECURITY enabled and bank 1 has a nonempty secure area |
-| 2 | 1 | FGBL signature required at startup |
-| 3 | 1 | CONF and APPL signatures required at startup |
-| 4 | 1 | OTA 0006 container signature required |
-| 5 | 1 | OTA 0005 allows FGBL and FGCB |
-| 6 | 1 | OTA 0006 allows FGBL and FGCB |
-| 7 | 0, 32 or 64 | SHA-256 digests of the configured public keys in build order |
+Flags use `0` for no, `1` for yes and `0xff` for unknown. OTA flags can
+also be `2` when the bootloader does not support the corresponding OTA
+format. Each key digest is the SHA-256 hash of the 512-byte modulus
+followed by the 3-byte exponent, both big-endian. The primary key comes
+first.
 
-Flags use `0` for no, `1` for yes and `0xff` for unknown. The three OTA
-fields also accept `2` when the entire format is unsupported. Each key
-digest covers the 512-byte modulus followed by the 3-byte exponent, both
-big-endian. The primary key comes first. The client MUST reject invalid flags,
-payload sizes other than 7, 39 or 71 bytes, duplicate digests and required
-signatures without a key.
+**Common reply (7, 39 or 71 bytes)**
 
-An empty request selects the product-specific response. Both
-layouts begin with the two hardware flags above.
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x00` | `u8` | MCU SECURITY enabled |
+| `0x01` | `u8` | MCU SECURITY enabled and bank 1 has a nonempty secure area |
+| `0x02` | `u8` | FGBL signature required at startup |
+| `0x03` | `u8` | CONF and APPL signatures required at startup |
+| `0x04` | `u8` | OTA 0006 container signature required |
+| `0x05` | `u8` | OTA 0005 allows FGBL and FGCB |
+| `0x06` | `u8` | OTA 0006 allows FGBL and FGCB |
+| `0x07` | `bytes[32]` | primary key digest in 39- and 71-byte payloads |
+| `0x27` | `bytes[32]` | second key digest in 71-byte payloads |
 
-| Product | Remaining fields | Total bytes |
-| --- | --- | --- |
-| Airbreak | Combined boot signature requirement, OTA 0006 signature requirement and optionally one key digest | 4 or 36 |
-| OpenFGBL | Boot policy byte and zero, one or two key digests | 3, 35 or 67 |
+**Bootloader-specific replies**
 
-Airbreak reports the combined flag as unknown when FGBL and CONF/APPL have
-different requirements. The OpenFGBL policy bits in ascending order require
-an OTA 0006 signature, require CONF/APPL signatures, prohibit replacement
-through 0005 and prohibit replacement through 0006.
+When the request payload is empty, the host MUST select the layout by
+the length of the successful response payload.
+
+**Airbreak (4 or 36 bytes)**
+
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x00` | `bytes[2]` | hardware flags as in the common reply |
+| `0x02` | `u8` | combined startup signature requirement for FGBL, CONF and APPL |
+| `0x03` | `u8` | OTA 0006 container signature required |
+| `0x04` | `bytes[32]` | primary key digest in 36-byte payloads |
+
+Airbreak reports `0xff` at offset `0x02` when the two startup signature
+flags in the common reply differ.
+
+**OpenFGBL (3, 35 or 67 bytes)**
+
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x00` | `bytes[2]` | hardware flags as in the common reply |
+| `0x02` | `u8` | policy bitmask |
+| `0x03` | `bytes[32]` | primary key digest in 35- and 67-byte payloads |
+| `0x23` | `bytes[32]` | second key digest in 67-byte payloads |
+
+| Policy bit | Meaning when set |
+|------------|------------------|
+| 0 | OTA 0006 requires a container signature |
+| 1 | Startup requires signatures for CONF and APPL |
+| 2 | OTA 0005 rejects FGBL and FGCB |
+| 3 | OTA 0006 rejects FGBL and FGCB |
+| 4..7 | reserved |
+
+The host MUST reject replies with invalid flags, invalid payload lengths
+or any reserved policy bit set. For common and OpenFGBL replies, it MUST
+also reject duplicate digests and a signature requirement without a key.
 
 ## Status values
+
+The host MUST treat every nonzero status as failure, including unknown
+values. Bootloader-specific statuses start at `0x0e`.
 
 | Value | Name | Meaning |
 |-------|------|---------|
 | `0x00` | `OK` | command completed |
-| `0x01` | `BadCommand` | command is not implemented |
+| `0x01` | `BadCommand` | command is not assigned to this bootloader |
 | `0x02` | `BadLength` | packet or command payload is invalid |
 | `0x03` | `BadCrc` | packet CRC does not match |
 | `0x04` | `BadVersion` | protocol version is unsupported |
-| `0x05` | `BadTarget` | target ID is unknown |
-| `0x06` | `RangeError` | range or required alignment is invalid |
-| `0x07` | `ReadFailure` | storage read failed |
-| `0x08` | `EraseFailure` | erase or erase verification failed |
-| `0x09` | `WriteFailure` | storage programming failed |
-| `0x0a` | `VerifyFailure` | programmed data did not match readback |
-| `0x0b` | `EntryTimeout` | AirCANnect did not enter service mode in time |
+| `0x05` | `BadTarget` | target is unknown or does not support this operation |
+| `0x06` | `RangeError` | range outside the target or invalid `FGCB` or `RTCB` length or alignment |
+| `0x07` | `ReadFailure` | bootloader denies `FGCB` read access or storage read fails |
+| `0x08` | `EraseFailure` | invalid `SPIN` block size or alignment, erase refusal, erase failure or verification failure |
+| `0x09` | `WriteFailure` | write is refused, programming fails or read-back fails |
+| `0x0a` | `VerifyFailure` | write verification mismatch or invalid SECURITY_INFO data |
+| `0x0b` | - | reserved for AirCANnect |
 | `0x0c` | `DecodeFailure` | compressed data is invalid or has the wrong raw length |
-| `0x0d` | `Busy` | AirCANnect service channel is in use by another connection |
-
-Bootloaders may define additional status values starting at `0x0e`. A client MUST treat
-every unknown nonzero status as command failure.
+| `0x0d` | - | reserved for AirCANnect |
 
 ## Error mapping
 
-The 0.16.0 service reports the first error reached in its validation order.
-Malformed ISO-TP or a packet too short to contain the service header and CRC
-produces no service response.
+The service reports the first error in validation order. Malformed ISO-TP
+traffic and packets shorter than the header and CRC produce no reply.
 
 ### General packet validation
 
-| Condition | Result |
+| Condition | Status |
 |-----------|--------|
-| complete packet size differs from `8 + payload_length + 2` | `BadLength`, if magic is valid. Otherwise no response |
 | magic is not `0xa5` | no response |
-| protocol version is not 2 | `BadVersion` |
+| complete packet size differs from `8 + payload_length + 2` | `BadLength` |
+| protocol version is unsupported | `BadVersion` |
 | CRC16 does not match | `BadCrc` |
 | request status is not zero | `BadLength` |
-| command is not assigned | `BadCommand` |
+| command is not assigned to this bootloader | `BadCommand` |
 
 ### Command validation
+
+For READ and READ_LZ4, only `FGCB` has an access check. A denial takes
+precedence over a range error on that target.
 
 | Command | Condition | Status |
 |---------|-----------|--------|
@@ -433,47 +455,39 @@ produces no service response.
 | READ | payload size is not 7 bytes | `BadLength` |
 | READ | length is zero or greater than 4085 | `BadLength` |
 | READ | target is unknown | `BadTarget` |
+| READ | target is `FGCB` and the bootloader denies read access | `ReadFailure` |
 | READ | requested range is outside the target | `RangeError` |
 | READ | `RTCB` offset or length is not 4-byte aligned | `RangeError` |
-| READ | driver refuses access or the read fails | `ReadFailure` |
+| READ | storage read fails | `ReadFailure` |
 | ERASE | payload size is not 9 bytes | `BadLength` |
 | ERASE | target is unknown | `BadTarget` |
-| ERASE | target is `BKPS`, `SRAM`, or `RTCB` | `BadTarget` |
+| ERASE | target is `BKPS`, `SRAM` or `RTCB` | `BadTarget` |
 | ERASE | requested range is outside the target | `RangeError` |
 | ERASE | `FGCB` length is not 128 KiB or address is not sector-aligned | `RangeError` |
-| ERASE | `FGCB` erase or erased-state verification fails | `EraseFailure` |
-| ERASE | `SPIN` length/alignment is not an aligned 4 KiB or 64 KiB block | `EraseFailure` |
-| ERASE | `SPIN` erase or erased-state verification fails | `EraseFailure` |
+| ERASE | `SPIN` length is neither 4 nor 64 KiB or offset is not a multiple of the length | `EraseFailure` |
+| ERASE | service refuses the erase | `EraseFailure` |
+| ERASE | erase or erased-state verification fails | `EraseFailure` |
 | WRITE | payload contains no data or data exceeds 4080 bytes | `BadLength` |
 | WRITE | target is unknown | `BadTarget` |
 | WRITE | requested range is outside the target | `RangeError` |
 | WRITE | `RTCB` offset or data length is not 4-byte aligned | `RangeError` |
 | WRITE | `FGCB` address or data length is not 32-byte aligned | `RangeError` |
-| WRITE | driver refuses programming, programming fails, or readback fails | `WriteFailure` |
-| WRITE | readback data differs from request data | `VerifyFailure` |
+| WRITE | target is `FGCB` and any sector is marked | `WriteFailure` |
+| WRITE | service refuses the write | `WriteFailure` |
+| WRITE | programming or read-back fails | `WriteFailure` |
+| WRITE | read-back data differs from request data | `VerifyFailure` |
 | RESET | payload is not empty | `BadLength` |
 | READ_LZ4 | payload size is not 7 bytes | `BadLength` |
 | READ_LZ4 | raw length is zero or greater than 4080 | `BadLength` |
-| READ_LZ4 | target or range is invalid | same result as READ |
-| READ_LZ4 | storage transfer fails | `ReadFailure` |
-| WRITE_LZ4 | metadata, raw length, or encoded length is invalid | `BadLength` |
-| WRITE_LZ4 | target or range is invalid | same result as WRITE |
+| READ_LZ4 | invalid target, denied access or invalid range | same status as READ |
+| READ_LZ4 | storage read fails | `ReadFailure` |
+| WRITE_LZ4 | metadata, raw length or encoded length is invalid | `BadLength` |
+| WRITE_LZ4 | target, range or alignment is invalid | same status as WRITE |
 | WRITE_LZ4 | block does not decode to the declared raw length | `DecodeFailure` |
-| WRITE_LZ4 | programming or readback fails | same result as WRITE |
+| WRITE_LZ4 | target is `FGCB` and any sector is marked | `WriteFailure` |
+| WRITE_LZ4 | service refuses the write | `WriteFailure` |
+| WRITE_LZ4 | programming or read-back fails | `WriteFailure` |
+| WRITE_LZ4 | read-back data differs from decoded data | `VerifyFailure` |
 | SECURITY_INFO | payload is neither empty nor a single `0x01` byte | `BadLength` |
-
-If response transmission itself fails, the service cannot report a status.
-RESET requests the MCU reset only after its successful response has completed
-CAN transmission.
-
-## Implementation checklist
-
-A conforming client MUST meet all of the following requirements.
-
-1. Serialize all integers little-endian.
-2. Select a 16-bit sequence per transaction.
-3. Reject responses with a different command or sequence.
-4. Validate packet length, magic, version, and CRC before using the payload.
-5. Obey Flow Control `BS` and `STmin` when using direct CAN.
-6. Enforce target bounds and erase/program alignment before mutation.
-7. Issue only one request at a time and treat timeouts as an unknown result.
+| SECURITY_INFO | bootloader cannot report security information | `BadCommand` |
+| SECURITY_INFO | invalid key count or missing digest | `VerifyFailure` |

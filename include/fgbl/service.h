@@ -41,11 +41,20 @@ enum {
     FGBL_SERVICE_DECODE_FAILURE = 0x0c,
 };
 
+/* CAN polling requires receive, send, millis and housekeeping.
+ * receive returns a positive value for a frame, zero for an empty queue
+ * or a negative value on failure. send returns zero after the controller
+ * confirms the frame or a negative value on failure. millis counts elapsed
+ * milliseconds modulo 2^32. The core calls housekeeping during polls
+ * and waits. */
 typedef struct {
     int (*receive)(void *context, uint8_t frame[8], uint8_t *length);
     int (*send)(void *context, const uint8_t *frame, uint8_t length);
     uint32_t (*millis)(void *context);
     void (*housekeeping)(void *context);
+    /* The core calls after_send for a deferred action once transmission
+     * of the success reply is confirmed. Do not call into the session
+     * from this callback. */
     void (*after_send)(void *context, uint8_t command);
     void *context;
 } FgblServiceIo;
@@ -56,6 +65,9 @@ typedef struct {
     bool deferred;
 } FgblServiceReply;
 
+/* The handler receives the request payload and writes at most
+ * FGBL_SERVICE_PAYLOAD_MAX response bytes. Set deferred to request
+ * after_send on successful delivery. */
 typedef FgblServiceReply (*FgblServiceHandler)(
     void *context, uint8_t command, const uint8_t *request,
     uint16_t request_length, uint8_t *response);
@@ -78,13 +90,24 @@ typedef struct {
     void *handler_context;
 } FgblService;
 
+/* The session copies io and borrows the callback and handler contexts. */
 void fgbl_service_init(FgblService *service, FgblServiceIo io,
                        FgblServiceHandler handler, void *handler_context);
+
+/* Poll for a request and send its reply once complete. The call returns
+ * zero on success or idle, or a negative value for reentry, a framing
+ * error or a failed transfer. */
 int fgbl_service_poll(FgblService *service);
 
-/* A transport delivers one complete request. Transmit must report final
- * delivery synchronously. A failed transfer cancels the deferred action. */
+/* The transmitter waits for confirmation of the entire reply before
+ * returning zero. Any other result cancels the deferred action. */
 typedef int (*FgblTransmit)(void *context, const uint8_t *packet, uint16_t length);
+
+/* Submit a complete request. The call returns -1 if the session is busy
+ * or transmit is missing. Otherwise it returns the transmitter's result
+ * or zero for a packet discarded due to its size or magic byte. Both a
+ * confirmed reply and a silent discard return zero. Track calls to
+ * transmit to distinguish them. */
 int fgbl_service_packet(FgblService *service, const uint8_t *packet, uint16_t length,
                         FgblTransmit transmit, void *context);
 
