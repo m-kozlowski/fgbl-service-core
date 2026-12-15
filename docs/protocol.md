@@ -25,6 +25,7 @@ options, respectively.
   - [READ_LZ4](#read_lz4-0x07)
   - [WRITE_LZ4](#write_lz4-0x08)
   - [SECURITY_INFO](#security_info-0x09)
+  - [DIAGNOSTICS](#diagnostics-0x0a)
 - [Status values](#status-values)
 - [Error mapping](#error-mapping)
 
@@ -171,7 +172,8 @@ bootloaders using this protocol version.
 | `0x07` | READ_LZ4 |
 | `0x08` | WRITE_LZ4 |
 | `0x09` | SECURITY_INFO |
-| `0x0a..0x0c` | unassigned |
+| `0x0a` | DIAGNOSTICS |
+| `0x0b..0x0c` | unassigned |
 | `0x0d` | ENABLE_SECURITY (OpenFGBL extension) |
 | `0x0e` | DISABLE_SECURITY (OpenFGBL extension) |
 | `0x0f..0xff` | unassigned |
@@ -406,6 +408,113 @@ The host MUST reject replies with invalid flags, invalid payload lengths
 or any reserved policy bit set. For common and OpenFGBL replies, it MUST
 also reject duplicate digests and a signature requirement without a key.
 
+### DIAGNOSTICS (`0x0a`)
+
+The host MUST send one byte to retrieve the service entry details or run
+read-only checks on the device.
+
+| Selector | Operation | Reply size |
+|----------|-----------|------------|
+| `0` | Read the entry summary without probing storage | 24 bytes |
+| `1` | Start a scan, replacing any unfinished scan | 64 bytes |
+| `2` | Continue the current scan | 64 bytes |
+
+The host MUST check the reply size and format. For a 64-byte reply it
+MUST also check the remaining work at offset `0x3c` and reject unknown
+values.
+
+| Value | Remaining work | Host action |
+|-------|----------------|-------------|
+| `0` | None | Use the completed report. |
+| `1` | Basic checks | The host MUST send selector `2` to obtain the basic results. |
+| `2` | Staged OTA payload only | The host MAY stop with the basic results or send selector `2` to continue verification. |
+
+When only the payload check remains, all other checks are complete.
+The host can already report the container format and target. Container
+integrity stays at `0` (not checked) until verification finishes. Both
+NOR reread counts for the scan can still increase.
+
+Any intervening command cancels the scan. After a timeout, the host
+SHOULD restart with selector `1`.
+
+**Entry summary**
+
+The first 24 bytes describe the current service entry, even after a
+transport restart or changes to storage. The failure and the operation
+that triggered a retry can refer to different sectors.
+
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x00` | `u8` | report format, `2` |
+| `0x01` | `u8` | entry reason, `5` for manual entry |
+| `0x02` | `u8` | OTA target at entry |
+| `0x03` | `u8` | retry result (`0` none, `1` successful, `2` failed, `3` interrupted) |
+| `0x04` | `bytes[8]` | failure that caused service entry |
+| `0x0c` | `bytes[8]` | failure that triggered a retry |
+| `0x14` | `u16` | NOR rereads after CRC errors during boot |
+| `0x16` | `u16` | successful rereads during boot |
+
+**Failure record**
+
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x00` | `u8` | operation |
+| `0x01` | `u8` | error |
+| `0x02` | `u8` | affected region |
+| `0x03` | `u8` | reserved |
+| `0x04` | `u32` | flash address of the affected operation |
+
+The bootloader defines the automatic entry reasons, operations and errors.
+In either failure record, zero means no detail for that field. Region
+and OTA target codes are `0` unknown, `1` FGBL, `2` CONF, `3` APPL,
+`4` APCX and `5` FGCB. APCX combines CONF and APPL.
+
+**Scan results**
+
+A successful command can report individual check failures. The host
+MUST distinguish checks that passed from checks the bootloader skipped
+or could not perform.
+
+| Offset | Type | Field |
+|--------|------|-------|
+| `0x18` | `u32` | reset flags (RCC RSR) |
+| `0x1c` | `u32` | boot counter |
+| `0x20` | `u16` | [marked flash sectors](#write-0x05), bit 0 for the first 128 KiB sector |
+| `0x22` | `u16` | supply ADC sample (2199 corresponds to 22 V) |
+| `0x24` | `u8` | CPU clock (`1` HSI 64 MHz, `2` PLL1P 200 MHz) |
+| `0x25` | `u8` | FDCAN clock (`1` HSE, `2` PLL1Q from HSE, `3` PLL1Q from HSI, `4` PLL2Q from HSI) |
+| `0x26` | `u8` | FDCAN initialization failures, saturated at 255 |
+| `0x27` | `u8` | first FDCAN timeout (`0` none, `1` leave clock stop, `2` enter INIT, `3` enable configuration, `4` leave INIT, `5` transmit) |
+| `0x28` | `u8` | clock and supply readiness for writes |
+| `0x29` | `u8` | OTA pending (`1` no, `2` yes) |
+| `0x2a` | `bytes[3]` | CRC16 results for FGBL, CONF and APPL |
+| `0x2d` | `bytes[3]` | RSA results for FGBL, CONF and APPL |
+| `0x30` | `bytes[3]` | SPI NOR JEDEC ID in device order |
+| `0x33` | `u8` | upgrade volume check |
+| `0x34` | `u8` | upgrade file check |
+| `0x35` | `u8` | staged container format (`5` or `6`) |
+| `0x36` | `u8` | staged target |
+| `0x37` | `u8` | container integrity check |
+| `0x38` | `u16` | NOR rereads after CRC errors during this scan |
+| `0x3a` | `u16` | successful rereads during this scan |
+| `0x3c` | `u8` | remaining work |
+| `0x3d` | `bytes[3]` | reserved |
+
+All bits set indicate unavailable reset flags, boot counter or ADC
+sample. Zero means unknown for the CPU and FDCAN clocks, write readiness,
+OTA pending state, JEDEC ID and container format. NOR counts saturate at
+65535.
+
+Write readiness codes are `1` ready, `2` flash timing unconfirmed,
+`3` voltage scaling unconfirmed, `4` low supply, `5` ADC unavailable and
+`6` waiting for stable supply. The host SHOULD check the sector mask
+separately before writing internal flash.
+
+Check results are `0` not checked, `1` OK, `2` invalid, `3` read error,
+`4` not required, `5` not applicable and `6` malformed. For the upgrade
+file, `1` means present and `2` means missing. The file can be present
+without a pending OTA request.
+
 ## Status values
 
 The host MUST treat every nonzero status as failure, including unknown
@@ -423,7 +532,7 @@ values. Bootloader-specific statuses start at `0x0e`.
 | `0x07` | `ReadFailure` | bootloader denies `FGCB` read access or storage read fails |
 | `0x08` | `EraseFailure` | invalid `SPIN` block size or alignment, erase refusal, erase failure or verification failure |
 | `0x09` | `WriteFailure` | write is refused, programming fails or read-back fails |
-| `0x0a` | `VerifyFailure` | write verification mismatch or invalid SECURITY_INFO data |
+| `0x0a` | `VerifyFailure` | write verification mismatch, invalid SECURITY_INFO data or invalid scan continuation |
 | `0x0b` | - | reserved for AirCANnect |
 | `0x0c` | `DecodeFailure` | compressed data is invalid or has the wrong raw length |
 | `0x0d` | - | reserved for AirCANnect |
@@ -491,3 +600,6 @@ precedence over a range error on that target.
 | SECURITY_INFO | payload is neither empty nor a single `0x01` byte | `BadLength` |
 | SECURITY_INFO | bootloader cannot report security information | `BadCommand` |
 | SECURITY_INFO | invalid key count or missing digest | `VerifyFailure` |
+| DIAGNOSTICS | payload size is not 1 byte or selector exceeds 2 | `BadLength` |
+| DIAGNOSTICS | bootloader cannot report diagnostics | `BadCommand` |
+| DIAGNOSTICS | continuation requested without a pending scan | `VerifyFailure` |

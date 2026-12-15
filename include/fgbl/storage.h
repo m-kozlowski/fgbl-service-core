@@ -30,7 +30,9 @@ typedef enum {
 #define FGBL_FLASH_WORD_SIZE 32u
 #define FGBL_NOR_PAGE_SIZE 256u
 
-/* All callbacks returning int use a positive value for success and zero
+/* Route BKPS, SRAM and RTCB requests from read and write to
+ * fgbl_memory_read and fgbl_memory_write in fgbl/memory.h.
+ * All callbacks returning int use a positive value for success and zero
  * for failure. Do not return negative error codes.
  * A read can cross flash banks and NOR pages. The core splits writes at
  * internal flash sectors or NOR pages. Each erase covers one internal
@@ -47,7 +49,9 @@ typedef struct {
      * single-sector fgbl_erase does not invoke this hook. */
     int (*can_erase_flash)(void *context, uint32_t address, uint32_t length);
     void *context;
-    uint16_t failed_sectors; /* Start at zero. The core maintains this mask. */
+    /* Initialize to zero. The core maintains this mask. Preserve it
+     * across transport restarts by reusing the same FgblStorage. */
+    uint16_t failed_sectors;
     /* Optional bounded work before each read-back block. */
     void (*housekeeping)(void *context);
     /* Optional check before each erase and each flash or NOR write fragment.

@@ -15,17 +15,20 @@ enum {
     FGBL_FDCAN_WAIT_TX = -5,
 };
 
-/* The caller supplies a 16 MHz kernel clock, enables and resets FDCAN1,
- * and provides millis and housekeeping. Set internal for an HSI source.
- * Initialization returns zero on success or a negative timeout code. */
+/* Supply a 16 MHz kernel clock, enable FDCAN1 and reset it before
+ * calling this function. Initialization uses millis and housekeeping.
+ * Set internal for an HSI source. Start the session only after this
+ * function returns zero. A negative result identifies the timeout. */
 int fgbl_fdcan_init(const FgblServiceIo *io, bool internal);
 
-/* The receiver returns 1 for a frame, 0 for an empty FIFO or -1 on
- * invalid data or bus-off. */
+/* Assign this function directly to FgblServiceIo.receive. It returns
+ * 1 for a frame, 0 for an empty FIFO or -1 on invalid data or bus-off. */
 int fgbl_fdcan_receive(void *context, uint8_t frame[8], uint8_t *length);
 
-/* The send callback passes its FgblServiceIo to this function.
- * The driver returns zero after TX confirmation or a negative error. */
+/* Wrap this function in FgblServiceIo.send. Pass the FgblServiceIo
+ * instance used for millis and housekeeping and keep it alive for the
+ * session. Return the driver's result to the core (zero after TX
+ * confirmation or a negative error). */
 int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frame, uint8_t length);
 
 #endif

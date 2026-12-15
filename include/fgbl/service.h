@@ -7,7 +7,7 @@
 #include "fgbl/storage.h"
 
 #define FGBL_SERVICE_VERSION_MAJOR 0u
-#define FGBL_SERVICE_VERSION_MINOR 16u
+#define FGBL_SERVICE_VERSION_MINOR 17u
 #define FGBL_SERVICE_VERSION_PATCH 0u
 
 #define FGBL_SERVICE_REQUEST_ID 0x3c1u
@@ -24,6 +24,7 @@ enum {
     FGBL_SERVICE_READ_LZ4 = 0x07,
     FGBL_SERVICE_WRITE_LZ4 = 0x08,
     FGBL_SERVICE_SECURITY_INFO = 0x09,
+    FGBL_SERVICE_DIAGNOSTICS = 0x0a,
 };
 
 enum {
@@ -46,15 +47,15 @@ enum {
  * or a negative value on failure. send returns zero after the controller
  * confirms the frame or a negative value on failure. millis counts elapsed
  * milliseconds modulo 2^32. The core calls housekeeping during polls
- * and waits. */
+ * and waits. Keep each call bounded so the core can check timeouts. */
 typedef struct {
     int (*receive)(void *context, uint8_t frame[8], uint8_t *length);
     int (*send)(void *context, const uint8_t *frame, uint8_t length);
     uint32_t (*millis)(void *context);
     void (*housekeeping)(void *context);
     /* The core calls after_send for a deferred action once transmission
-     * of the success reply is confirmed. Do not call into the session
-     * from this callback. */
+     * of the success reply is confirmed. For FGBL_SERVICE_RESET, reset
+     * the device here. Do not call into the session from this callback. */
     void (*after_send)(void *context, uint8_t command);
     void *context;
 } FgblServiceIo;
@@ -103,11 +104,12 @@ int fgbl_service_poll(FgblService *service);
  * returning zero. Any other result cancels the deferred action. */
 typedef int (*FgblTransmit)(void *context, const uint8_t *packet, uint16_t length);
 
-/* Submit a complete request. The call returns -1 if the session is busy
- * or transmit is missing. Otherwise it returns the transmitter's result
- * or zero for a packet discarded due to its size or magic byte. Both a
- * confirmed reply and a silent discard return zero. Track calls to
- * transmit to distinguish them. */
+/* Transports that deliver complete packets can submit a request here.
+ * The call returns -1 if the session is busy or transmit is missing.
+ * Otherwise it returns the transmitter's result or zero for a packet
+ * discarded due to its size or magic byte. Both a confirmed reply and
+ * a silent discard return zero. Track calls to transmit to distinguish
+ * them. */
 int fgbl_service_packet(FgblService *service, const uint8_t *packet, uint16_t length,
                         FgblTransmit transmit, void *context);
 

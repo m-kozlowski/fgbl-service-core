@@ -2,6 +2,8 @@
 #include "bytes.h"
 #include "lz4.h"
 
+#include <stddef.h>
+
 static FgblServiceReply reply(uint8_t status, uint16_t length, bool deferred)
 {
     FgblServiceReply result = {status, length, deferred};
@@ -43,6 +45,36 @@ static FgblServiceReply security_reply(const FgblServiceCommands *commands,
     return reply(FGBL_SERVICE_OK, size, false);
 }
 
+/* The Air11 ABI lays out this fixed-size reply in little-endian order.
+ * Copy bytes because the response payload need not be word-aligned. */
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "diagnostics require little-endian fields");
+_Static_assert(sizeof(FgblDiagnosticEvent) == 8, "diagnostic event layout");
+_Static_assert(offsetof(FgblDiagnostics, reset_flags) == 24, "diagnostic summary layout");
+_Static_assert(sizeof(FgblDiagnostics) == 64, "diagnostic report layout");
+
+static FgblServiceReply diagnostics_reply(const FgblServiceCommands *commands,
+                                          const uint8_t *request, uint16_t length,
+                                          uint8_t *response)
+{
+    if (length != 1 || request[0] > FGBL_DIAG_CONTINUE) return reply(FGBL_SERVICE_BAD_LENGTH, 0, false);
+    if (!commands->diagnostics) return reply(FGBL_SERVICE_BAD_COMMAND, 0, false);
+
+    uint8_t mode = request[0];
+    FgblDiagnostics report = {
+        .reset_flags = UINT32_MAX,
+        .boot_count = UINT32_MAX,
+        .supply_adc = UINT16_MAX,
+    };
+    if (!commands->diagnostics(commands->context, mode, &report))
+        return reply(FGBL_SERVICE_VERIFY_FAILURE, 0, false);
+    report.format = 2;
+    report.failed_sectors = commands->storage->failed_sectors;
+    uint16_t size = mode == FGBL_DIAG_QUICK ? offsetof(FgblDiagnostics, reset_flags) : sizeof(report);
+    const uint8_t *data = (const uint8_t *)&report;
+    for (unsigned i = 0; i < size; i++) response[i] = data[i];
+    return reply(FGBL_SERVICE_OK, size, false);
+}
+
 FgblServiceReply fgbl_service_dispatch(
     void *context, uint8_t command, const uint8_t *request,
     uint16_t request_length, uint8_t *response)
@@ -65,6 +97,9 @@ FgblServiceReply fgbl_service_dispatch(
     }
     if (command == FGBL_SERVICE_SECURITY_INFO) {
         return security_reply(commands, request, request_length, response);
+    }
+    if (command == FGBL_SERVICE_DIAGNOSTICS) {
+        return diagnostics_reply(commands, request, request_length, response);
     }
     if (command == FGBL_SERVICE_RESET) {
         return request_length == 0 ? reply(FGBL_SERVICE_OK, 0, true) :
