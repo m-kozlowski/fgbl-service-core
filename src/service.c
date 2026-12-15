@@ -3,6 +3,9 @@
 
 #include "fgbl/crc.h"
 
+/* A full block of consecutive frames fits in FDCAN RX FIFO0. */
+#define ISOTP_RX_BLOCK_SIZE 64u
+
 uint16_t fgbl_crc16_update(uint16_t crc, const uint8_t *data, size_t size)
 {
     for (size_t i = 0; i < size; i++) {
@@ -33,7 +36,7 @@ static void append_request(FgblService *service, const uint8_t *data,
 
 static int send_flow_control(FgblService *service)
 {
-    const uint8_t frame[3] = {0x30, 32, 0};
+    const uint8_t frame[3] = {0x30, ISOTP_RX_BLOCK_SIZE, 0};
     return service->io.send(service->io.context, frame, sizeof(frame));
 }
 
@@ -88,7 +91,7 @@ static int receive_packet_frame(FgblService *service, const uint8_t *frame,
         service->receiving = false;
         return 1;
     }
-    if (++service->block_count == 32) {
+    if (++service->block_count == ISOTP_RX_BLOCK_SIZE) {
         service->block_count = 0;
         if (send_flow_control(service) != 0) {
             service->receiving = false;
@@ -136,13 +139,14 @@ static int wait_flow_control(FgblService *service, uint8_t *block_size)
 static int send_can_packet(void *context, const uint8_t *packet, uint16_t packet_length)
 {
     FgblService *service = context;
-    uint8_t frame[8];
-    frame[0] = (uint8_t)(0x10u | (packet_length >> 8));
-    frame[1] = (uint8_t)packet_length;
+    uint8_t frames[8 * FGBL_SERVICE_TX_FRAMES];
+    _Static_assert(sizeof(frames) <= UINT8_MAX, "CAN batch must fit the send length");
+    frames[0] = (uint8_t)(0x10u | (packet_length >> 8));
+    frames[1] = (uint8_t)packet_length;
     for (uint8_t i = 0; i < 6; i++) {
-        frame[i + 2] = packet[i];
+        frames[i + 2] = packet[i];
     }
-    if (service->io.send(service->io.context, frame, 8) != 0) {
+    if (service->io.send(service->io.context, frames, 8) != 0) {
         return -1;
     }
     uint8_t block_size;
@@ -152,19 +156,21 @@ static int send_can_packet(void *context, const uint8_t *packet, uint16_t packet
     uint16_t offset = 6;
     uint8_t sequence_number = 1;
     uint8_t block_count = 0;
+    uint8_t used = 0;
     while (offset < packet_length) {
         uint16_t remaining = packet_length - offset;
         uint8_t chunk = (uint8_t)(remaining > 7 ? 7 : remaining);
-        frame[0] = (uint8_t)(0x20u | sequence_number);
+        frames[used++] = (uint8_t)(0x20u | sequence_number);
         for (uint8_t i = 0; i < chunk; i++) {
-            frame[i + 1] = packet[offset + i];
+            frames[used++] = packet[offset++];
         }
-        if (service->io.send(service->io.context, frame, (uint8_t)(chunk + 1u)) != 0) {
-            return -1;
-        }
-        offset += chunk;
         sequence_number = (uint8_t)((sequence_number + 1u) & 0x0fu);
-        if (offset < packet_length && block_size != 0 && ++block_count == block_size) {
+        bool block_end = block_size != 0 && ++block_count == block_size;
+        if (used == sizeof(frames) || block_end || offset == packet_length) {
+            if (service->io.send(service->io.context, frames, used) != 0) return -1;
+            used = 0;
+        }
+        if (block_end && offset < packet_length) {
             block_count = 0;
             if (wait_flow_control(service, &block_size) != 0) {
                 return -1;

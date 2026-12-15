@@ -27,8 +27,7 @@ int fgbl_fdcan_receive(void *context, uint8_t frame[8], uint8_t *length);
 
 /* Wrap this function in FgblServiceIo.send. Pass the FgblServiceIo
  * instance used for millis and housekeeping and keep it alive for the
- * session. Return the driver's result to the core (zero after TX
- * confirmation or a negative error). */
-int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frame, uint8_t length);
+ * session. Forward the complete batch and return the driver's result. */
+int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frames, uint8_t length);
 
 #endif

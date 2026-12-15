@@ -8,12 +8,13 @@
 
 #define FGBL_SERVICE_VERSION_MAJOR 0u
 #define FGBL_SERVICE_VERSION_MINOR 17u
-#define FGBL_SERVICE_VERSION_PATCH 0u
+#define FGBL_SERVICE_VERSION_PATCH 1u
 
 #define FGBL_SERVICE_REQUEST_ID 0x3c1u
 #define FGBL_SERVICE_RESPONSE_ID 0x3c0u
 #define FGBL_SERVICE_PACKET_MAX 4095u
 #define FGBL_SERVICE_PAYLOAD_MAX 4085u
+#define FGBL_SERVICE_TX_FRAMES 16u
 
 enum {
     FGBL_SERVICE_INFO = 0x02,
@@ -44,13 +45,16 @@ enum {
 
 /* CAN polling requires receive, send, millis and housekeeping.
  * receive returns a positive value for a frame, zero for an empty queue
- * or a negative value on failure. send returns zero after the controller
- * confirms the frame or a negative value on failure. millis counts elapsed
- * milliseconds modulo 2^32. The core calls housekeeping during polls
- * and waits. Keep each call bounded so the core can check timeouts. */
+ * or a negative value on failure. millis counts elapsed milliseconds
+ * modulo 2^32. The core calls housekeeping during polls and waits.
+ * Keep each call bounded so the core can check timeouts. */
 typedef struct {
     int (*receive)(void *context, uint8_t frame[8], uint8_t *length);
-    int (*send)(void *context, const uint8_t *frame, uint8_t length);
+    /* Send 1 to FGBL_SERVICE_TX_FRAMES consecutive CAN frames in order.
+     * length counts bytes. Each frame takes eight bytes except the last,
+     * which takes the remaining one to eight bytes. Return zero only after
+     * the controller confirms every frame, or a negative value on failure. */
+    int (*send)(void *context, const uint8_t *frames, uint8_t length);
     uint32_t (*millis)(void *context);
     void (*housekeeping)(void *context);
     /* The core calls after_send for a deferred action once transmission

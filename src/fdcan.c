@@ -1,4 +1,5 @@
 #include "fgbl/fdcan.h"
+#include "bytes.h"
 
 /* STM32H753 FDCAN1 and the Air11 PA11/PA12 pin pair. */
 #define REG32(address) (*(volatile uint32_t *)(uintptr_t)(address))
@@ -27,6 +28,7 @@
 #define RXF1C          CAN1(0x0b0u)
 #define RXESC          CAN1(0x0bcu)
 #define TXBC           CAN1(0x0c0u)
+#define TXFQS          CAN1(0x0c4u)
 #define TXESC          CAN1(0x0c8u)
 #define TXBRP          CAN1(0x0ccu)
 #define TXBAR          CAN1(0x0d0u)
@@ -41,12 +43,13 @@
 #define CCCR_CSR  (1u << 4)
 #define PSR_BO    (1u << 7)
 
-/* One standard ID filter, FIFO 0 and one dedicated TX buffer.
- * Each element uses two header words and eight bytes of data. */
+/* Use FIFO order for frames sharing one CAN ID. Each element uses
+ * two header words and eight bytes of data. */
 #define MESSAGE_RAM ((volatile uint32_t *)(uintptr_t)0x4000ac00u)
 #define RX_ELEMENTS 64u
 #define TX_WORD (1u + RX_ELEMENTS * 4u)
-#define RAM_WORDS (TX_WORD + 4u)
+#define RAM_WORDS (TX_WORD + FGBL_SERVICE_TX_FRAMES * 4u)
+#define TXFQS_TFFL 0x3fu
 
 static inline void barrier(void)
 {
@@ -100,7 +103,7 @@ int fgbl_fdcan_init(const FgblServiceIo *io, bool internal)
     RXF1C = TX_WORD * 4u;
     RXBC = TX_WORD * 4u;
     TXEFC = TX_WORD * 4u;
-    TXBC = (TX_WORD * 4u) | (1u << 16);
+    TXBC = (TX_WORD * 4u) | (FGBL_SERVICE_TX_FRAMES << 24);
     RXESC = 0;
     TXESC = 0;
     MESSAGE_RAM[0] = 0x88000000u | (FGBL_SERVICE_REQUEST_ID << 16) | 0x7ffu;
@@ -142,26 +145,51 @@ int fgbl_fdcan_receive(void *context, uint8_t frame[8], uint8_t *length)
     return valid ? 1 : -1;
 }
 
-int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frame, uint8_t length)
+static void store_frame(uint32_t slot, const uint8_t *frame, uint8_t length)
 {
-    if (length > 8u) return -1;
-    if (!wait_bit(io, &TXBRP, 1u, 0)) return FGBL_FDCAN_WAIT_TX;
-
     /* Only aligned 32-bit accesses are valid in message RAM. */
-    volatile uint32_t *element = MESSAGE_RAM + TX_WORD;
-    uint32_t data[2] = {0, 0};
-    for (uint32_t i = 0; i < length; i++) {
-        data[i / 4u] |= (uint32_t)frame[i] << (8u * (i & 3u));
-    }
+    volatile uint32_t *element = MESSAGE_RAM + TX_WORD + slot * 4u;
     element[0] = FGBL_SERVICE_RESPONSE_ID << 18;
     element[1] = (uint32_t)length << 16;
-    element[2] = data[0];
-    element[3] = data[1];
+    if (length == 8u) {
+        element[2] = get_u32(frame);
+        element[3] = get_u32(frame + 4);
+    } else {
+        uint8_t padded[8] = {0};
+        for (uint8_t i = 0; i < length; i++) padded[i] = frame[i];
+        element[2] = get_u32(padded);
+        element[3] = get_u32(padded + 4);
+    }
+}
+
+int fgbl_fdcan_send(const FgblServiceIo *io, const uint8_t *frames, uint8_t length)
+{
+    if (!length || length > 8u * FGBL_SERVICE_TX_FRAMES) return -1;
+    /* A timed-out add or cancellation can still be in progress while
+     * the FIFO reports all slots free. */
+    if (!wait_bit(io, &TXBAR, UINT32_MAX, 0) || !wait_bit(io, &TXBCR, UINT32_MAX, 0) ||
+        !wait_bit(io, &TXFQS, TXFQS_TFFL, FGBL_SERVICE_TX_FRAMES)) {
+        return FGBL_FDCAN_WAIT_TX;
+    }
+
+    uint32_t slot = (TXFQS >> 16) & 0x1fu;
+    if (slot >= FGBL_SERVICE_TX_FRAMES) return -1;
+    uint32_t mask = 0;
+    while (length) {
+        uint8_t dlc = length > 8u ? 8u : length;
+        store_frame(slot, frames, dlc);
+        mask |= 1u << slot;
+        slot = (slot + 1u) % FGBL_SERVICE_TX_FRAMES;
+        frames += dlc;
+        length -= dlc;
+    }
     barrier();
-    TXBAR = 1u;
-    bool done = wait_bit(io, &TXBRP, 1u, 0);
-    if (!done || !(TXBTO & 1u)) {
-        TXBCR = 1u;
+    TXBAR = mask;
+    /* A running TX scan can delay acceptance. Wait for the add request
+     * before checking pending bits and confirmations from this batch. */
+    bool done = wait_bit(io, &TXBAR, mask, 0) && wait_bit(io, &TXBRP, mask, 0);
+    if (!done || (TXBTO & mask) != mask) {
+        TXBCR = mask;
         return done ? -1 : FGBL_FDCAN_WAIT_TX;
     }
     return 0;
